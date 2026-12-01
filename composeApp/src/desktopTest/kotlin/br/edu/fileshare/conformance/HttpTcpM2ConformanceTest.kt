@@ -235,6 +235,7 @@ class HttpTcpM2ConformanceTest {
     }
 
     private fun readRawHttpResponse(socket: Socket): RawHttpResponse {
+        socket.soTimeout = 5_000
         val input = BufferedInputStream(socket.getInputStream())
         var contentLength = 0
         var statusCode = 0

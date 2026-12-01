@@ -124,7 +124,10 @@ class ManualPeerConnectorTest {
                 runCatching {
                     silentServer.accept().use { Thread.sleep(600) }
                 }
-            }.apply { start() }
+            }.apply {
+                isDaemon = true
+                start()
+            }
 
             try {
                 val timeoutResult = connector.connectByManualIp("127.0.0.1", silentServer.localPort)

@@ -35,6 +35,7 @@ import br.edu.fileshare.storage.StoredFileDescriptor
 import br.edu.fileshare.ui.viewmodel.FileShareRuntimePort
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -131,6 +132,8 @@ class DesktopAppRuntime(
     private var gatewayProbeConnector: ManualPeerConnector? = null
     @Volatile
     private var hotspotFallback: HotspotFallbackCoordinator? = null
+    @Volatile
+    private var gatewayProbeJob: Job? = null
 
     val transferCoordinator = TransferCoordinator(
         httpClient = httpClient,
@@ -233,9 +236,7 @@ class DesktopAppRuntime(
                         clock = clock,
                         onInterfacesChanged = {
                             _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
-                            scope.launch(Dispatchers.IO) {
-                                hotspotFallback?.probeGateways(force = true)
-                            }
+                            triggerGatewayProbeAsync(force = true)
                         },
                         onPeriodicTick = {
                             _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
@@ -249,9 +250,7 @@ class DesktopAppRuntime(
                     )
                     coordinator.startBestEffort()
                     discoveryCoordinator = coordinator
-                    scope.launch(Dispatchers.IO) {
-                        hotspotFallback?.probeGateways(force = true)
-                    }
+                    triggerGatewayProbeAsync(force = true)
                     boundPort
                 }
             }
@@ -351,11 +350,24 @@ class DesktopAppRuntime(
         scope.cancel("Aplicacao Desktop encerrada.")
     }
 
+    private fun triggerGatewayProbeAsync(force: Boolean) {
+        val currentHotspot = hotspotFallback ?: return
+        if (!force && gatewayProbeJob?.isActive == true) return
+        if (force) {
+            gatewayProbeJob?.cancel()
+        }
+        gatewayProbeJob = scope.launch(Dispatchers.IO) {
+            currentHotspot.probeGateways(force = force)
+        }
+    }
+
     private suspend fun stopActiveServices(reason: String) {
         discoveryCoordinator?.let { coordinator ->
             runCatching { coordinator.stop(reason = reason) }
         }
         discoveryCoordinator = null
+        gatewayProbeJob?.cancel()
+        gatewayProbeJob = null
         hotspotFallback = null
         gatewayProbeConnector?.close()
         gatewayProbeConnector = null
