@@ -10,9 +10,10 @@ import br.edu.fileshare.desktop.storage.DesktopFilePicker
 import br.edu.fileshare.desktop.storage.DesktopNioFileSink
 import br.edu.fileshare.network.client.FsapHttpClient
 import br.edu.fileshare.network.discovery.DiscoveredPeer
+import br.edu.fileshare.network.discovery.DiscoveryCoordinator
+import br.edu.fileshare.network.discovery.HotspotFallbackCoordinator
 import br.edu.fileshare.network.discovery.ManualConnectResult
 import br.edu.fileshare.network.discovery.ManualPeerConnector
-import br.edu.fileshare.network.discovery.DiscoveryCoordinator
 import br.edu.fileshare.network.discovery.JvmMulticastTransport
 import br.edu.fileshare.network.discovery.JvmNetworkInterfaceProvider
 import br.edu.fileshare.network.discovery.PeerRegistry
@@ -40,14 +41,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -128,6 +128,10 @@ class DesktopAppRuntime(
     var manualConnector = createManualConnector(activeIdentity)
         private set
 
+    private var gatewayProbeConnector: ManualPeerConnector? = null
+    @Volatile
+    private var hotspotFallback: HotspotFallbackCoordinator? = null
+
     val transferCoordinator = TransferCoordinator(
         httpClient = httpClient,
         parentScope = scope,
@@ -181,6 +185,14 @@ class DesktopAppRuntime(
                             host = "0.0.0.0",
                             port = port,
                             tlsBundle = tlsBundle,
+                            onPeerIdentifyReceived = { callerIdentity, remoteAddress ->
+                                hotspotFallback?.handleIncomingIdentify(
+                                    scope = scope,
+                                    callerIdentity = callerIdentity,
+                                    remoteAddress = remoteAddress,
+                                    httpServerUsesTls = _tlsEnabled.value,
+                                )
+                            },
                         ),
                         logger = logger,
                         clock = clock,
@@ -195,6 +207,18 @@ class DesktopAppRuntime(
                     httpClient.updateLocalIdentity(activeIdentity)
                     manualConnector.close()
                     manualConnector = createManualConnector(activeIdentity)
+                    gatewayProbeConnector?.close()
+                    val probeConnector = createGatewayProbeConnector(activeIdentity)
+                    gatewayProbeConnector = probeConnector
+                    hotspotFallback = HotspotFallbackCoordinator(
+                        localDeviceId = localDeviceId,
+                        localAddressesProvider = { _localAddresses.value },
+                        gatewayCandidatesProvider = { networkInterfaceProvider.listGatewayCandidates() },
+                        peerRegistry = peerRegistry,
+                        probeConnector = probeConnector,
+                        clock = clock,
+                        logger = logger,
+                    )
                     httpServer = server
                     _localAddresses.value = detectedAddresses
 
@@ -207,10 +231,27 @@ class DesktopAppRuntime(
                         localIdentityProvider = { activeIdentity },
                         scope = scope,
                         clock = clock,
+                        onInterfacesChanged = {
+                            _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
+                            scope.launch(Dispatchers.IO) {
+                                hotspotFallback?.probeGateways(force = true)
+                            }
+                        },
+                        onPeriodicTick = {
+                            _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
+                            hotspotFallback?.probeGateways(force = false)
+                        },
+                        onManualRefresh = {
+                            _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
+                            hotspotFallback?.probeGateways(force = true)
+                        },
                         logger = logger,
                     )
                     coordinator.startBestEffort()
                     discoveryCoordinator = coordinator
+                    scope.launch(Dispatchers.IO) {
+                        hotspotFallback?.probeGateways(force = true)
+                    }
                     boundPort
                 }
             }
@@ -259,9 +300,17 @@ class DesktopAppRuntime(
         return Result.success(transferId)
     }
 
-    override suspend fun refreshDiscovery(): Result<Unit> {
+    override suspend fun refreshDiscovery(): Result<Unit> = withContext(Dispatchers.IO) {
         _localAddresses.value = networkInterfaceProvider.listLocalIpv4Addresses()
-        return discoveryCoordinator?.refresh() ?: Result.success(Unit)
+        val coordinator = discoveryCoordinator
+        if (coordinator != null) {
+            coordinator.refresh()
+        } else {
+            runCatching {
+                hotspotFallback?.probeGateways(force = true)
+                Unit
+            }
+        }
     }
 
     suspend fun connectByManualIp(
@@ -295,6 +344,9 @@ class DesktopAppRuntime(
             }
         }
         manualConnector.close()
+        gatewayProbeConnector?.close()
+        gatewayProbeConnector = null
+        hotspotFallback = null
         httpClient.close()
         scope.cancel("Aplicacao Desktop encerrada.")
     }
@@ -304,6 +356,9 @@ class DesktopAppRuntime(
             runCatching { coordinator.stop(reason = reason) }
         }
         discoveryCoordinator = null
+        hotspotFallback = null
+        gatewayProbeConnector?.close()
+        gatewayProbeConnector = null
         httpServer?.let { srv ->
             runCatching {
                 srv.stop(
@@ -348,6 +403,14 @@ class DesktopAppRuntime(
         clock = clock,
     )
 
+    private fun createGatewayProbeConnector(identity: DeviceIdentity): ManualPeerConnector = ManualPeerConnector(
+        localIdentity = identity,
+        peerRegistry = peerRegistry,
+        logger = logger,
+        clock = clock,
+        connectTimeoutMs = HotspotFallbackCoordinator.DEFAULT_PROBE_TIMEOUT_MS,
+    )
+
     private fun loadExistingReceivedFiles(directory: Path = currentDownloadDirectory) {
         runCatching {
             val dir = directory.toAbsolutePath().normalize()
@@ -384,16 +447,7 @@ class DesktopAppRuntime(
             return home.resolve("Downloads").resolve("Kshare").toAbsolutePath().normalize()
         }
 
-        fun enumerateLocalIpv4Addresses(): List<String> = runCatching {
-            NetworkInterface.getNetworkInterfaces()
-                ?.toList()
-                .orEmpty()
-                .filter { iface -> iface.isUp && !iface.isLoopback && !iface.isVirtual }
-                .flatMap { iface -> iface.inetAddresses.toList() }
-                .filterIsInstance<Inet4Address>()
-                .filter { addr -> !addr.isLoopbackAddress && !addr.isLinkLocalAddress }
-                .mapNotNull { it.hostAddress }
-                .distinct()
-        }.getOrElse { emptyList() }
+        fun enumerateLocalIpv4Addresses(): List<String> =
+            JvmNetworkInterfaceProvider().listLocalIpv4Addresses()
     }
 }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
@@ -15,7 +16,9 @@ import java.net.StandardSocketOptions
 
 /**
  * Implementacao JVM/Android de [MulticastTransport] sobre `MulticastSocket` com TTL=1,
- * `SO_REUSEADDR=true` e `joinGroup` explicito nas interfaces fisicas selecionadas (`TASK-DISC-001`).
+ * `SO_REUSEADDR=true`, `SO_BROADCAST=true`, `joinGroup` explicito nas interfaces LAN/Hotspot,
+ * envio complementar via broadcast direcionado de sub-rede (para SoftAP Android/Windows que filtram multicast)
+ * e atualizacao dinamica de interfaces (`refreshInterfaces`).
  */
 class JvmMulticastTransport(
     private val groupIp: String = DiscoveryDefaults.MULTICAST_GROUP,
@@ -41,6 +44,12 @@ class JvmMulticastTransport(
     private var joinedInterfaces: List<NetworkInterface> = emptyList()
 
     @Volatile
+    private var broadcastTargets: List<Inet4Address> = emptyList()
+
+    @Volatile
+    private var interfaceSnapshotKey: List<String> = emptyList()
+
+    @Volatile
     private var openFlag: Boolean = false
 
     @Volatile
@@ -60,6 +69,7 @@ class JvmMulticastTransport(
                 val multicastSocket = MulticastSocket(null)
                 try {
                     multicastSocket.reuseAddress = true
+                    multicastSocket.broadcast = true
                     multicastSocket.bind(InetSocketAddress(port))
                     multicastSocket.timeToLive = ttl
                     runCatching {
@@ -68,61 +78,128 @@ class JvmMulticastTransport(
 
                     val resolvedGroup = InetAddress.getByName(groupIp)
                     val resolvedPort = multicastSocket.localPort
-                    val selectedNics = interfaceProvider.selectJoinableInterfaces()
-                    val joined = mutableListOf<NetworkInterface>()
-
-                    if (selectedNics.isNotEmpty()) {
-                        val groupSocketAddr = InetSocketAddress(resolvedGroup, resolvedPort)
-                        for (item in selectedNics) {
-                            runCatching {
-                                multicastSocket.joinGroup(groupSocketAddr, item.networkInterface)
-                                joined += item.networkInterface
-                            }.onFailure { err ->
-                                logger?.warn(
-                                    component = "JvmMulticastTransport",
-                                    message = "Falha ao ingressar multicast na interface ${item.info.name} (${item.info.ipv4Address}): ${err.message}",
-                                )
-                            }
-                        }
-                    } else if (allowLoopbackFallback) {
-                        val loopbackNic = runCatching {
-                            NetworkInterface.getByInetAddress(InetAddress.getLoopbackAddress())
-                        }.getOrNull()
-                        val groupSocketAddr = InetSocketAddress(resolvedGroup, resolvedPort)
-                        val joinedSpecific = loopbackNic != null && runCatching {
-                            multicastSocket.joinGroup(groupSocketAddr, loopbackNic)
-                            joined += loopbackNic
-                        }.isSuccess
-                        if (!joinedSpecific) {
-                            @Suppress("DEPRECATION")
-                            multicastSocket.joinGroup(resolvedGroup)
-                        }
-                    }
-
-                    if (joined.isEmpty() && selectedNics.isNotEmpty()) {
-                        throw SocketException("Nenhuma interface LAN conseguiu ingressar no grupo multicast $groupIp:$resolvedPort.")
-                    }
+                    syncInterfacesLocked(
+                        multicastSocket = multicastSocket,
+                        resolvedGroup = resolvedGroup,
+                        resolvedPort = resolvedPort,
+                        initialOpen = true,
+                    )
 
                     socket = multicastSocket
                     groupAddress = resolvedGroup
-                    joinedInterfaces = joined
                     activePort = resolvedPort
                     openFlag = true
 
                     logger?.info(
                         component = "JvmMulticastTransport",
-                        message = "Socket UDP multicast aberto em $groupIp:$resolvedPort (interfaces=${joined.map { it.name }}).",
+                        message = "Socket UDP aberto em $groupIp:$resolvedPort " +
+                            "(multicast=${joinedInterfaces.map { it.name }}, " +
+                            "broadcast=${broadcastTargets.mapNotNull { it.hostAddress }}).",
                     )
                 } catch (ex: Throwable) {
                     runCatching { multicastSocket.close() }
                     socket = null
                     groupAddress = null
                     joinedInterfaces = emptyList()
+                    broadcastTargets = emptyList()
+                    interfaceSnapshotKey = emptyList()
                     openFlag = false
                     throw ex
                 }
             }
         }
+    }
+
+    override suspend fun refreshInterfaces(): Boolean = lifecycleMutex.withLock {
+        val currentSocket = socket ?: return@withLock false
+        val currentGroup = groupAddress ?: return@withLock false
+        if (!openFlag || currentSocket.isClosed) return@withLock false
+
+        withContext(Dispatchers.IO) {
+            syncInterfacesLocked(
+                multicastSocket = currentSocket,
+                resolvedGroup = currentGroup,
+                resolvedPort = activePort,
+                initialOpen = false,
+            )
+        }
+    }
+
+    private fun syncInterfacesLocked(
+        multicastSocket: MulticastSocket,
+        resolvedGroup: InetAddress,
+        resolvedPort: Int,
+        initialOpen: Boolean,
+    ): Boolean {
+        val discoverableNics = interfaceProvider.selectDiscoverableInterfaces()
+        val newSnapshotKey = discoverableNics.map { nic ->
+            "${nic.info.name}|${nic.info.ipv4Address}|${nic.info.broadcastAddress}|${nic.supportsMulticast}"
+        }
+        if (!initialOpen && newSnapshotKey == interfaceSnapshotKey) {
+            return false
+        }
+
+        val groupSocketAddr = InetSocketAddress(resolvedGroup, resolvedPort)
+        val joinableNics = discoverableNics.filter { it.supportsMulticast }
+        val desiredByName = joinableNics.associateBy { it.networkInterface.name }
+        val currentByName = joinedInterfaces.associateBy { it.name }
+
+        // Sai das interfaces que desapareceram antes de ingressar nas novas
+        for ((oldName, oldIf) in currentByName) {
+            if (oldName !in desiredByName) {
+                runCatching { multicastSocket.leaveGroup(groupSocketAddr, oldIf) }
+            }
+        }
+
+        val updatedJoined = mutableListOf<NetworkInterface>()
+        for (item in joinableNics) {
+            val ifName = item.networkInterface.name
+            val existing = currentByName[ifName]
+            if (existing != null) {
+                updatedJoined += existing
+                continue
+            }
+            runCatching {
+                multicastSocket.joinGroup(groupSocketAddr, item.networkInterface)
+                updatedJoined += item.networkInterface
+            }.onFailure { err ->
+                logger?.warn(
+                    component = "JvmMulticastTransport",
+                    message = "Falha ao ingressar multicast na interface ${item.info.name} (${item.info.ipv4Address}): ${err.message}",
+                )
+            }
+        }
+
+        val updatedBroadcasts = discoverableNics
+            .mapNotNull { it.broadcastAddress }
+            .distinctBy { it.hostAddress }
+
+        if (initialOpen && updatedJoined.isEmpty() && updatedBroadcasts.isEmpty() && allowLoopbackFallback) {
+            val loopbackNic = runCatching {
+                NetworkInterface.getByInetAddress(InetAddress.getLoopbackAddress())
+            }.getOrNull()
+            val joinedSpecific = loopbackNic != null && runCatching {
+                multicastSocket.joinGroup(groupSocketAddr, loopbackNic)
+                updatedJoined += loopbackNic
+            }.isSuccess
+            if (!joinedSpecific) {
+                @Suppress("DEPRECATION")
+                runCatching { multicastSocket.joinGroup(resolvedGroup) }
+            }
+        }
+
+        joinedInterfaces = updatedJoined
+        broadcastTargets = updatedBroadcasts
+        interfaceSnapshotKey = newSnapshotKey
+
+        if (!initialOpen) {
+            logger?.info(
+                component = "JvmMulticastTransport",
+                message = "Interfaces UDP atualizadas (multicast=${updatedJoined.map { it.name }}, " +
+                    "broadcast=${updatedBroadcasts.mapNotNull { it.hostAddress }}).",
+            )
+        }
+        return true
     }
 
     override suspend fun send(bytes: ByteArray) {
@@ -135,28 +212,54 @@ class JvmMulticastTransport(
 
         sendMutex.withLock {
             withContext(Dispatchers.IO) {
-                val packet = DatagramPacket(bytes, bytes.size, targetGroup, activePort)
-                if (joinedInterfaces.isNotEmpty()) {
-                    var lastError: Throwable? = null
-                    var sentCount = 0
-                    for (netIf in joinedInterfaces) {
+                val targetsJoined = joinedInterfaces
+                val targetsBroadcast = broadcastTargets
+                if (targetsJoined.isEmpty() && targetsBroadcast.isEmpty()) {
+                    if (allowLoopbackFallback) {
+                        val packet = DatagramPacket(bytes, bytes.size, targetGroup, activePort)
+                        activeSocket.send(packet)
+                    }
+                    return@withContext
+                }
+
+                var lastError: Throwable? = null
+                var sentCount = 0
+
+                if (targetsJoined.isNotEmpty()) {
+                    val multicastPacket = DatagramPacket(bytes, bytes.size, targetGroup, activePort)
+                    for (netIf in targetsJoined) {
                         try {
                             activeSocket.networkInterface = netIf
-                            activeSocket.send(packet)
+                            activeSocket.send(multicastPacket)
                             sentCount++
                         } catch (ex: Throwable) {
                             lastError = ex
                             logger?.warn(
                                 component = "JvmMulticastTransport",
-                                message = "Falha ao enviar datagrama pela interface ${netIf.name}: ${ex.message}",
+                                message = "Falha ao enviar datagrama multicast pela interface ${netIf.name}: ${ex.message}",
                             )
                         }
                     }
-                    if (sentCount == 0 && lastError != null) {
-                        throw lastError
+                }
+
+                // Envio complementar em broadcast de sub-rede para SoftAP/Hotspot Android ou Windows
+                // onde quadros multicast 239.255.x.x podem ser filtrados pelo driver.
+                for (bcastAddr in targetsBroadcast) {
+                    try {
+                        val broadcastPacket = DatagramPacket(bytes, bytes.size, bcastAddr, activePort)
+                        activeSocket.send(broadcastPacket)
+                        sentCount++
+                    } catch (ex: Throwable) {
+                        lastError = ex
+                        logger?.warn(
+                            component = "JvmMulticastTransport",
+                            message = "Falha ao enviar datagrama broadcast para ${bcastAddr.hostAddress}: ${ex.message}",
+                        )
                     }
-                } else {
-                    activeSocket.send(packet)
+                }
+
+                if (sentCount == 0 && lastError != null) {
+                    throw lastError
                 }
             }
         }
@@ -196,6 +299,8 @@ class JvmMulticastTransport(
         socket = null
         groupAddress = null
         joinedInterfaces = emptyList()
+        broadcastTargets = emptyList()
+        interfaceSnapshotKey = emptyList()
 
         if (currentSocket != null && !currentSocket.isClosed) {
             if (currentGroup != null) {

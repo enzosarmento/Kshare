@@ -1,6 +1,8 @@
 package br.edu.fileshare.android.network
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import br.edu.fileshare.core.logging.FsapLogger
 import br.edu.fileshare.network.discovery.DiscoveryDefaults
@@ -8,10 +10,12 @@ import br.edu.fileshare.network.discovery.JvmMulticastTransport
 import br.edu.fileshare.network.discovery.JvmNetworkInterfaceProvider
 import br.edu.fileshare.network.discovery.LanInterfaceInfo
 import br.edu.fileshare.network.discovery.MulticastTransport
+import br.edu.fileshare.network.discovery.NetworkInterfaceFilter
 import br.edu.fileshare.network.discovery.NetworkInterfaceProvider
 import br.edu.fileshare.network.discovery.UdpDatagram
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.net.Inet4Address
 
 /**
  * Abstracao testavel de um `WifiManager.MulticastLock` no Android (`TASK-AND-001`).
@@ -198,11 +202,36 @@ class AndroidMulticastLockManager(
 }
 
 /**
- * Filtro e ordenacao de interfaces LAN especifica do Android (`TASK-AND-001`).
- * Exclui interfaces celulares/dummy (`rmnet`, `ccmni`, `pdp`, `dummy`) e prioriza `wlan*`.
+ * Filtro e ordenacao de interfaces LAN/Hotspot especifica do Android (`TASK-AND-001`).
+ * Exclui interfaces celulares/464XLAT/dummy (`rmnet`, `v4-rmnet`, `r_rmnet`, `ccmni`, `clat`, `wwan`, `pdp`, `dummy`)
+ * e prioriza Wi-Fi (`wlan*`) e SoftAP/Hotspot (`swlan*`, `ap*`, `softap*`, `rndis*`).
  */
 object AndroidLanInterfaceHelper {
-    val ANDROID_EXCLUDED_PREFIXES: List<String> = listOf("rmnet", "ccmni", "pdp", "dummy")
+    val ANDROID_EXCLUDED_PREFIXES: List<String> = listOf(
+        "rmnet",
+        "r_rmnet",
+        "v4-rmnet",
+        "ccmni",
+        "v4-ccmni",
+        "pdp",
+        "clat",
+        "wwan",
+        "epdg",
+        "ims",
+        "dummy",
+    )
+
+    val ANDROID_PRIORITY_PREFIXES: List<String> = listOf(
+        "wlan",
+        "swlan",
+        "ap",
+        "softap",
+        "eth",
+        "en",
+        "rndis",
+        "usb",
+        "ncm",
+    )
 
     fun isAndroidEligibleInterface(name: String, displayName: String = name): Boolean {
         val lowerName = name.trim().lowercase()
@@ -217,24 +246,98 @@ object AndroidLanInterfaceHelper {
             .filter { isAndroidEligibleInterface(it.name, it.displayName) }
             .sortedWith(
                 compareBy<LanInterfaceInfo>(
-                    { !it.name.lowercase().startsWith("wlan") },
+                    { priorityRank(it.name) },
+                    { !it.supportsMulticast },
                     { it.name.lowercase() },
                 ),
             )
+
+    private fun priorityRank(name: String): Int {
+        val lowerName = name.trim().lowercase()
+        val idx = ANDROID_PRIORITY_PREFIXES.indexOfFirst { lowerName.startsWith(it) }
+        return if (idx >= 0) idx else ANDROID_PRIORITY_PREFIXES.size
+    }
 }
 
 /**
- * Provedor de interfaces de rede adaptado para dispositivos Android, priorizando `wlan0`.
+ * Provedor de interfaces de rede adaptado para dispositivos Android, priorizando Wi-Fi (`wlan0`) e Hotspot (`swlan0`/`ap0`).
  */
 class AndroidNetworkInterfaceProvider(
     private val baseProvider: NetworkInterfaceProvider = JvmNetworkInterfaceProvider(
         extraExcludedPrefixes = AndroidLanInterfaceHelper.ANDROID_EXCLUDED_PREFIXES,
-        prioritizedPrefixes = listOf("wlan"),
+        prioritizedPrefixes = AndroidLanInterfaceHelper.ANDROID_PRIORITY_PREFIXES,
     ),
+    context: Context? = null,
 ) : NetworkInterfaceProvider {
+
+    constructor(context: Context) : this(
+        baseProvider = JvmNetworkInterfaceProvider(
+            extraExcludedPrefixes = AndroidLanInterfaceHelper.ANDROID_EXCLUDED_PREFIXES,
+            prioritizedPrefixes = AndroidLanInterfaceHelper.ANDROID_PRIORITY_PREFIXES,
+        ),
+        context = context,
+    )
+
+    private val appContext: Context? = context?.applicationContext
 
     override fun listLanInterfaces(): List<LanInterfaceInfo> =
         AndroidLanInterfaceHelper.prioritizeWifiInterfaces(baseProvider.listLanInterfaces())
+
+    fun listGatewayCandidates(): List<String> {
+        val osGateways = extractNonCellularWifiGateways(appContext)
+        val jvmBase = baseProvider as? JvmNetworkInterfaceProvider
+        if (jvmBase != null) {
+            return jvmBase.listGatewayCandidates(extraGateways = osGateways)
+        }
+        val lanInterfaces = listLanInterfaces()
+        val ownIps = lanInterfaces.mapTo(linkedSetOf()) { it.ipv4Address }
+        val candidates = linkedSetOf<String>()
+        for (gw in osGateways) {
+            if (gw !in ownIps && NetworkInterfaceFilter.isRfc1918Ipv4(gw)) {
+                candidates += gw
+            }
+        }
+        for (nic in lanInterfaces) {
+            val gw = nic.subnetGatewayCandidate ?: continue
+            if (gw !in ownIps && NetworkInterfaceFilter.isRfc1918Ipv4(gw)) {
+                candidates += gw
+            }
+        }
+        return candidates.toList()
+    }
+
+    private fun extractNonCellularWifiGateways(context: Context?): List<String> {
+        val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return emptyList()
+        return runCatching {
+            val result = linkedSetOf<String>()
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            for (network in networks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    continue
+                }
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    continue
+                }
+                val linkProps = cm.getLinkProperties(network) ?: continue
+                for (route in linkProps.routes) {
+                    if (!route.isDefaultRoute) continue
+                    val gw = route.gateway as? Inet4Address ?: continue
+                    val ip = gw.hostAddress ?: continue
+                    if (NetworkInterfaceFilter.isRfc1918Ipv4(ip)) {
+                        result += ip
+                    }
+                }
+            }
+            result.toList()
+        }.getOrElse { emptyList() }
+    }
 }
 
 /**
@@ -265,7 +368,7 @@ class AndroidMulticastTransport(
             maxDatagramBytes = maxDatagramBytes,
             interfaceProvider = JvmNetworkInterfaceProvider(
                 extraExcludedPrefixes = AndroidLanInterfaceHelper.ANDROID_EXCLUDED_PREFIXES,
-                prioritizedPrefixes = listOf("wlan"),
+                prioritizedPrefixes = AndroidLanInterfaceHelper.ANDROID_PRIORITY_PREFIXES,
             ),
             enableLoopback = enableLoopback,
             allowLoopbackFallback = allowLoopbackFallback,
@@ -304,6 +407,13 @@ class AndroidMulticastTransport(
 
     override suspend fun send(bytes: ByteArray) {
         delegate.send(bytes)
+    }
+
+    override suspend fun refreshInterfaces(): Boolean {
+        if (delegate.isOpen && !lockManager.isHeld) {
+            runCatching { lockManager.acquire() }
+        }
+        return delegate.refreshInterfaces()
     }
 
     override suspend fun receive(): UdpDatagram? = delegate.receive()

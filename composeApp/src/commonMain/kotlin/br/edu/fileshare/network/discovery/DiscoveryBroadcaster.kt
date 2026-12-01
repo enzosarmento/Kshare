@@ -36,6 +36,7 @@ class DiscoveryBroadcaster(
     private val clock: Clock = SystemClock,
     private val announceIntervalMs: Long = DiscoveryDefaults.ANNOUNCE_INTERVAL_MS,
     private val maxDatagramBytes: Int = DiscoveryDefaults.MAX_DATAGRAM_BYTES,
+    private val onBeforePeriodicAnnounce: suspend () -> Unit = {},
     private val logger: FsapLogger? = null,
 ) {
     private val stateMutex = Mutex()
@@ -58,6 +59,7 @@ class DiscoveryBroadcaster(
                 delay(announceIntervalMs)
                 if (!running) break
                 try {
+                    onBeforePeriodicAnnounce()
                     sendAnnounceNow()
                 } catch (ce: CancellationException) {
                     throw ce

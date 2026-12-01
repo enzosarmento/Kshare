@@ -958,7 +958,7 @@ private fun PeersAndSendPane(
                     EmptyStateCard(
                         icon = KShareIcons.Radar,
                         title = "Buscando dispositivos na rede...",
-                        subtitle = "Mantenha os aparelhos na mesma rede Wi-Fi/LAN ou utilize \"Conectar por IP\".",
+                        subtitle = "Mantenha os aparelhos na mesma rede Wi-Fi, LAN ou Hotspot móvel (4G/5G), ou utilize \"Conectar por IP\".",
                     )
                 }
             } else {

@@ -26,12 +26,12 @@ Para garantir funcionamento confiável, a implementação de `NetworkInterfacePr
 
 1. `networkInterface.isUp == true`
 2. `networkInterface.isLoopback == false`
-3. `networkInterface.supportsMulticast() == true`
+3. `networkInterface.supportsMulticast() == true` (para ingresso no grupo multicast; interfaces SoftAP/Hotspot como `swlan*`, `ap*`, `softap*` e tethering USB `rndis*` com `supportsMulticast() == false` permanecem elegíveis para exposição de IP TCP e broadcast direcionado de sub-rede)
 4. `networkInterface.isVirtual == false`
-5. Descartar interfaces cujo nome (`name` ou `displayName` em lowercase) comece com prefixos virtuais conhecidos: `docker`, `br-`, `veth`, `virbr`, `vmnet`, `vboxnet`, `tun`, `tap`, `wg`, `tailscale`.
+5. Descartar interfaces virtuais/celulares cujo nome (`name` ou `displayName` em lowercase) corresponda a prefixos excluídos: `docker`, `br-`, `veth`, `virbr`, `vmnet`, `vboxnet`, `tun`, `tap`, `wg`, `tailscale`, `lo`/`loopback` (sem bloquear adaptadores Windows `"Local Area Connection*"` usados por Hotspot/ICS) e, no Android, interfaces celulares WAN (`rmnet`, `r_rmnet`, `v4-rmnet`, `ccmni`, `v4-ccmni`, `pdp`, `clat`, `wwan`, `epdg`, `ims`, `dummy`).
 6. Possuir pelo menos um `Inet4Address` válido de escopo privado RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12` ou `192.168.0.0/16`).
 
-O socket multicast deve realizar `joinGroup(InetSocketAddress("239.255.70.83", 53318), netIf)` e emitir datagramas `ANNOUNCE`/`DISCOVER` explicitamente nas interfaces físicas selecionadas.
+O socket multicast deve realizar `joinGroup(InetSocketAddress("239.255.70.83", 53318), netIf)` nas interfaces compatíveis, habilitar `SO_BROADCAST = true` com envio complementar para o endereço de broadcast direcionado da sub-rede (`192.168.x.255:53318`) e reavaliar dinamicamente interfaces (`refreshInterfaces`) caso um Hotspot 4G/5G seja ativado após a inicialização do aplicativo.
 
 ---
 
@@ -72,10 +72,10 @@ No sistema operacional Android, o chip Wi-Fi filtra pacotes multicast por padrã
 
 ---
 
-## 5. Alternativa de Conexão Manual por Endereço IP
+## 5. Alternativa de Conexão Manual por Endereço IP e Fallback para Hotspot Móvel
 
-Quando a rede local bloquear multicast (ex: redes corporativas, universitárias ou roteadores com *Isolation* parcial que ainda permitem TCP unicast entre IPs da mesma sub-rede):
-1. O usuário aciona a opção **"Conectar por IP"** na interface e informa o endereço IPv4 (ex: `192.168.1.45`) e, opcionalmente, a porta TCP (padrão `53317`).
-2. O cliente realiza uma requisição HTTP/TCP `POST /fsap/v1/identify` (mensagem `IDENTIFY`) com timeout de conexão de `5000 ms` (`T_TCP_CONNECT_TIMEOUT`).
-3. Se o servidor responder `200 OK` com seu envelope `IDENTIFY` válido e versão compatível (`1.x`), o dispositivo remoto é inserido na `PeerRegistry` com estado `CONNECTED` (marcado com origem `MANUAL_IP`, isento de expiração pelo sweep timer de multicast enquanto responder em TCP) e fica imediatamente disponível para envio de arquivos.
+Quando a rede local ou o modo **Roteador Wi-Fi / Hotspot 4G/5G** bloquear tráfego UDP (multicast `239.255.70.83` e broadcast direcionado de sub-rede):
+1. O cliente conectado ao Hotspot pode sondar automaticamente via TCP (`POST /fsap/v1/identify`) o gateway da sub-rede local (ex.: `192.168.43.1:53317` ou `192.168.137.1:53317`) obtido via `ConnectivityManager.LinkProperties` (Android), `/proc/net/route` (Linux) ou primeiro host da sub-rede.
+2. Ao receber um `POST /fsap/v1/identify`, o nó receptor verifica reciprocamente o par remetente usando seu `remoteAddress` TCP e `payload.httpPort` (com cooldown anti-laço), garantindo descoberta bidirecional automática mesmo sem UDP.
+3. Adicionalmente, o usuário sempre pode acionar a opção **"Conectar por IP"** na interface e informar manualmente o endereço IPv4 (ex: `192.168.1.45`) e a porta TCP (padrão `53317`); o cliente realiza `POST /fsap/v1/identify` (`5000 ms` `T_TCP_CONNECT_TIMEOUT`) e o par é inserido na `PeerRegistry` com estado `CONNECTED` (`MANUAL_IP`, isento de expiração pelo sweep timer de multicast enquanto responder em TCP).
 
