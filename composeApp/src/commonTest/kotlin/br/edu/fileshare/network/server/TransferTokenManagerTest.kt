@@ -109,5 +109,39 @@ class TransferTokenManagerTest {
         )
         assertEquals(FsapErrorCode.UNAUTHORIZED_TRANSFER, afterRevoke.errorCode)
     }
+
+    @Test
+    fun `stream ativo impede expiracao do token durante upload ou commit demorado e renova janela apos liberar`() {
+        val clock = FakeClock()
+        val manager = TransferTokenManager(
+            clock = clock,
+            tokenTtlMillis = FsapConstants.T_TOKEN_IDLE_TTL_MS,
+        )
+
+        val issued = manager.issueToken(TRANSFER_A, setOf("f1", "f2"))
+        assertTrue(manager.acquireActiveStream(TRANSFER_A))
+
+        // Simula upload + commit MediaStore de 90s (3x o TTL de ociosidade) sem chamadas intermediarias
+        clock.currentMs += 90_000L
+        assertEquals(0, manager.purgeExpired())
+        assertIs<TokenValidationResult.Authorized>(
+            manager.validateSessionToken(TRANSFER_A, issued.token),
+        )
+
+        // Ao finalizar o upload/commit, libera stream ativo e renova janela de 30s para o proximo arquivo
+        assertTrue(manager.releaseActiveStream(TRANSFER_A))
+        clock.currentMs += 20_000L
+        assertIs<TokenValidationResult.Authorized>(
+            manager.validateAndRefresh(TRANSFER_A, "f2", issued.token),
+        )
+
+        // Novo silencio de 30s sem stream ativo volta a expirar normalmente
+        clock.currentMs += FsapConstants.T_TOKEN_IDLE_TTL_MS
+        val expired = assertIs<TokenValidationResult.Denied>(
+            manager.validateSessionToken(TRANSFER_A, issued.token),
+        )
+        assertEquals(FsapErrorCode.UNAUTHORIZED_TRANSFER, expired.errorCode)
+        assertEquals(0, manager.activeCount())
+    }
 }
 

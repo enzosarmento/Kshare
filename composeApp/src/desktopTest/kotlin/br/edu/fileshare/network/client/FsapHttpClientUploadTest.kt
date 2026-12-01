@@ -15,11 +15,15 @@ import br.edu.fileshare.protocol.model.DeviceType
 import br.edu.fileshare.protocol.model.PlatformType
 import br.edu.fileshare.protocol.statemachine.TransferState
 import br.edu.fileshare.storage.FileReadSession
+import br.edu.fileshare.storage.FileSink
 import br.edu.fileshare.storage.FileSource
 import br.edu.fileshare.storage.InMemoryFileSink
 import br.edu.fileshare.storage.InMemoryFileSource
+import br.edu.fileshare.storage.StagedFileSession
+import br.edu.fileshare.storage.StoredFileDescriptor
 import br.edu.fileshare.storage.SyntheticPatternFileSource
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -255,5 +259,130 @@ class FsapHttpClientUploadTest {
             assertEquals(TransferState.FAILED, accept.session.stateMachine.currentState())
             assertEquals(TransferState.FAILED, manager.findSnapshot(accept.session.transferId)?.state)
             assertTrue(sink.stagedPartKeys().isEmpty())
+        }
+
+    @Test
+    fun `upload longo que excede streamTimeoutMs no tempo total e commit lento nao sofrem STREAM_TIMEOUT nem expiracao de token`() =
+        runBlocking {
+            assertEquals(250L, FsapHttpClient.computePostUploadVerifyTimeoutMs(250L, 4_096L))
+            assertTrue(FsapHttpClient.computePostUploadVerifyTimeoutMs(15_000L, 6_710_886_400L) > 1_600_000L)
+
+            val logger = InMemoryFsapLogger()
+            val delegateSink = InMemoryFileSink()
+            val slowCommitSink = object : FileSink by delegateSink {
+                override suspend fun openPartSession(
+                    transferId: String,
+                    fileId: String,
+                    requestedFileName: String,
+                    expectedSizeBytes: Long,
+                ): StagedFileSession {
+                    val inner = delegateSink.openPartSession(transferId, fileId, requestedFileName, expectedSizeBytes)
+                    return object : StagedFileSession by inner {
+                        override suspend fun commitPart(
+                            verifiedSha256: String,
+                            totalBytesWritten: Long,
+                        ): StoredFileDescriptor {
+                            if (fileId == "file-1") {
+                                // Simula commit lento (260ms > tokenIdleTtlMs=200ms) no primeiro arquivo do lote
+                                delay(260L)
+                            }
+                            return inner.commitPart(verifiedSha256, totalBytesWritten)
+                        }
+                    }
+                }
+            }
+
+            val streamTimeoutMs = 350L
+            val tokenIdleTtlMs = 200L
+            val tokens = TransferTokenManager(logger = logger, tokenTtlMillis = tokenIdleTtlMs)
+            val sessionManager = ServerTransferSessionManager(
+                tokenManager = tokens,
+                fileSink = slowCommitSink,
+                scope = this,
+                logger = logger,
+                tokenIdleTtlMs = tokenIdleTtlMs,
+            )
+            val server = FsapHttpServer(
+                config = FsapHttpServerConfig(
+                    identity = SERVER_IDENTITY.copy(httpPort = 0),
+                    host = "127.0.0.1",
+                    port = 0,
+                ),
+                logger = logger,
+                transferServices = FsapTransferServerServices(
+                    sessionManager = sessionManager,
+                    fileSink = slowCommitSink,
+                    approvalHandler = AutoAcceptTransferApprovalHandler,
+                    streamReadTimeoutMs = streamTimeoutMs,
+                ),
+            )
+            val port = server.start()
+            val client = FsapHttpClient(
+                localIdentity = SENDER_IDENTITY,
+                logger = logger,
+                streamTimeoutMs = streamTimeoutMs,
+            )
+
+            try {
+                // 12 chunks de 64 KB = 768 KB; cada chunk leva ~75 ms (~900 ms no total > 2.5x streamTimeoutMs=350ms)
+                val firstPayload = ByteArray(12 * FsapConstants.CHUNK_SIZE_BYTES) { idx -> (idx % 239).toByte() }
+                var openCount = 0
+                val pacedFirstSource = object : FileSource {
+                    override val fileName: String = "grande_simulado.bin"
+                    override val sizeBytes: Long = firstPayload.size.toLong()
+                    override val mimeType: String = "application/octet-stream"
+
+                    override suspend fun openReadSession(): FileReadSession {
+                        val shouldPace = openCount++ > 0
+                        return object : FileReadSession {
+                            private var offset = 0
+
+                            override suspend fun readChunk(buffer: ByteArray): Int {
+                                if (offset >= firstPayload.size) return -1
+                                if (shouldPace) {
+                                    delay(75L)
+                                }
+                                val count = minOf(buffer.size, firstPayload.size - offset)
+                                firstPayload.copyInto(buffer, 0, offset, offset + count)
+                                offset += count
+                                return count
+                            }
+
+                            override suspend fun close() = Unit
+                        }
+                    }
+                }
+                val secondPayload = ByteArray(2 * FsapConstants.CHUNK_SIZE_BYTES) { idx -> (idx % 197).toByte() }
+                val secondSource = InMemoryFileSource("segundo_arquivo.bin", secondPayload)
+
+                val prepared = client.indexSourcesSequential(listOf(pacedFirstSource, secondSource))
+                val endpoint = FsapPeerEndpoint(host = "127.0.0.1", port = port)
+                val accept = assertIs<PrepareTransferResult.Accepted>(
+                    client.prepareTransfer(endpoint, prepared.map { it.descriptor }),
+                )
+
+                val result = client.uploadAcceptedBatch(
+                    session = accept.session,
+                    sourcesByFileId = prepared.associate { it.descriptor.fileId to it.source },
+                )
+
+                if (result is TransferBatchUploadResult.Failed) {
+                    kotlin.test.fail(
+                        "Upload falhou inesperadamente com ${result.errorCode}: ${result.message}",
+                        result.cause,
+                    )
+                }
+                val completed = assertIs<TransferBatchUploadResult.Completed>(result)
+                assertEquals(TransferState.COMPLETED, completed.stateMachine.currentState())
+                assertEquals(TransferState.COMPLETED, sessionManager.findSnapshot(accept.session.transferId)?.state)
+                assertContentEquals(firstPayload, delegateSink.readCommittedBytes("grande_simulado.bin"))
+                assertContentEquals(secondPayload, delegateSink.readCommittedBytes("segundo_arquivo.bin"))
+                assertTrue(delegateSink.stagedPartKeys().isEmpty())
+                assertEquals(0, tokens.activeCount())
+            } finally {
+                client.close()
+                sessionManager.close()
+                server.stop()
+            }
         }
 }

@@ -56,7 +56,14 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.utils.io.ByteWriteChannel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
@@ -657,37 +664,125 @@ class FsapHttpClient(
         onBytesSent: suspend (bytesSent: Long) -> Unit = {},
     ): TransferFileStatusPayload {
         val url = session.endpoint.url(FsapConstants.Routes.transferContent(session.transferId, fileItem.fileId))
+
+        val timeoutState = UploadTimeoutState()
+        val writeStarted = CompletableDeferred<Unit>()
+        val bodyUploadCompleted = CompletableDeferred<Unit>()
+
         val streamingBody = object : OutgoingContent.WriteChannelContent() {
             override val contentType: ContentType = ContentType.Application.OctetStream
             override val contentLength: Long = fileItem.sizeBytes
 
             override suspend fun writeTo(channel: ByteWriteChannel) {
-                IncrementalSha256Channel.copySourceToWriteChannel(
-                    source = source,
-                    writeChannel = channel,
-                    chunkSizeBytes = session.chunkSizeBytes,
-                    onChunkSent = onBytesSent,
-                )
+                writeStarted.complete(Unit)
+                try {
+                    IncrementalSha256Channel.copySourceToWriteChannel(
+                        source = source,
+                        writeChannel = channel,
+                        chunkSizeBytes = session.chunkSizeBytes,
+                        writeTimeoutMs = streamTimeoutMs,
+                        transferId = session.transferId,
+                        fileId = fileItem.fileId,
+                        onChunkSent = onBytesSent,
+                    )
+                    bodyUploadCompleted.complete(Unit)
+                } catch (protocolEx: FsapProtocolException) {
+                    if (protocolEx.errorCode == FsapErrorCode.STREAM_TIMEOUT) {
+                        timeoutState.timeoutFailure = protocolEx
+                    }
+                    bodyUploadCompleted.completeExceptionally(protocolEx)
+                    throw protocolEx
+                } catch (other: Throwable) {
+                    bodyUploadCompleted.completeExceptionally(other)
+                    throw other
+                }
             }
         }
 
         val activeClient = clientFor(session.endpoint)
-        val response = activeClient.put(url) {
-            applyStandardFsapHeaders()
-            header(FsapHeaders.TRANSFER_TOKEN, session.transferToken)
-            header(FsapHeaders.FILE_SHA256, fileItem.sha256)
-            applyOptionalTimeouts(
-                client = activeClient,
-                connectMs = connectTimeoutMs,
-                socketMs = streamTimeoutMs,
-                requestMs = HttpTimeoutConfig.INFINITE_TIMEOUT_MS,
-            )
-            setBody(streamingBody)
+        val (status, rawBody) = try {
+            coroutineScope {
+                val putDeferred = async {
+                    // Ktor CIO aplica socketTimeoutMillis no canal de leitura enquanto o PUT ainda escreve;
+                    // timeouts reais de escrita por bloco e confirmacao pos-upload sao vigiados pelas corrotinas abaixo.
+                    val response = activeClient.put(url) {
+                        applyStandardFsapHeaders()
+                        header(FsapHeaders.TRANSFER_TOKEN, session.transferToken)
+                        header(FsapHeaders.FILE_SHA256, fileItem.sha256)
+                        applyOptionalTimeouts(
+                            client = activeClient,
+                            connectMs = connectTimeoutMs,
+                            socketMs = HttpTimeoutConfig.INFINITE_TIMEOUT_MS,
+                            requestMs = HttpTimeoutConfig.INFINITE_TIMEOUT_MS,
+                        )
+                        setBody(streamingBody)
+                    }
+                    val text = response.bodyAsText()
+                    timeoutState.responseReceived = true
+                    response.status to text
+                }
+
+                val watchdogJob = launch {
+                    val safeConnectWait = connectTimeoutMs.coerceAtLeast(0L)
+                    val safeStreamWait = streamTimeoutMs.coerceAtLeast(1L)
+                    val startWaitMs = if (safeConnectWait > Long.MAX_VALUE - safeStreamWait) {
+                        Long.MAX_VALUE
+                    } else {
+                        safeConnectWait + safeStreamWait
+                    }
+                    val started = withTimeoutOrNull(startWaitMs) {
+                        writeStarted.await()
+                        true
+                    } ?: false
+
+                    if (!started) {
+                        if (!timeoutState.responseReceived && putDeferred.isActive) {
+                            val startTimeout = FsapProtocolException(
+                                errorCode = FsapErrorCode.STREAM_TIMEOUT,
+                                message = "Timeout de socket/stream ao iniciar transmissao para ${session.endpoint.host}:${session.endpoint.port}.",
+                                transferId = session.transferId,
+                                fileId = fileItem.fileId,
+                            )
+                            timeoutState.timeoutFailure = startTimeout
+                            putDeferred.cancel(CancellationException(startTimeout.message, startTimeout))
+                        }
+                        return@launch
+                    }
+
+                    val bodySucceeded = runCatching { bodyUploadCompleted.await() }.isSuccess
+                    if (!bodySucceeded) return@launch
+
+                    val verifyTimeoutMs = computePostUploadVerifyTimeoutMs(streamTimeoutMs, fileItem.sizeBytes)
+                    delay(verifyTimeoutMs)
+
+                    if (!timeoutState.responseReceived && putDeferred.isActive) {
+                        val verifyTimeout = FsapProtocolException(
+                            errorCode = FsapErrorCode.STREAM_TIMEOUT,
+                            message = "Timeout de socket/stream aguardando confirmacao de ${session.endpoint.host}:${session.endpoint.port} apos ${verifyTimeoutMs}ms.",
+                            transferId = session.transferId,
+                            fileId = fileItem.fileId,
+                        )
+                        timeoutState.timeoutFailure = verifyTimeout
+                        putDeferred.cancel(CancellationException(verifyTimeout.message, verifyTimeout))
+                    }
+                }
+
+                try {
+                    putDeferred.await()
+                } finally {
+                    watchdogJob.cancel()
+                }
+            }
+        } catch (ex: Throwable) {
+            val capturedTimeout = timeoutState.timeoutFailure
+            if (capturedTimeout != null && currentCoroutineContext().isActive) {
+                throw capturedTimeout
+            }
+            throw ex
         }
 
-        val rawBody = response.bodyAsText()
-        if (response.status != HttpStatusCode.OK) {
-            throw parseErrorPayloadOrFallback(response.status, rawBody)
+        if (status != HttpStatusCode.OK) {
+            throw parseErrorPayloadOrFallback(status, rawBody)
         }
 
         val envelope = try {
@@ -941,9 +1036,33 @@ class FsapHttpClient(
         tlsClients.forEach { runCatching { it.close() } }
     }
 
+    private class UploadTimeoutState {
+        @Volatile
+        var timeoutFailure: FsapProtocolException? = null
+
+        @Volatile
+        var responseReceived: Boolean = false
+    }
+
     companion object {
         private const val CLIENT_APPROVAL_GRACE_MS = 2_000L
         private const val REMOTE_CANCEL_PROBE_TIMEOUT_MS = 1_500L
+        private const val MIN_COMMIT_THROUGHPUT_BYTES_PER_SEC = 4L * 1024L * 1024L
+
+        internal fun computePostUploadVerifyTimeoutMs(
+            baseStreamTimeoutMs: Long,
+            fileSizeBytes: Long,
+        ): Long {
+            val safeBase = baseStreamTimeoutMs.coerceAtLeast(1L)
+            val safeSize = fileSizeBytes.coerceAtLeast(0L)
+            val extraSeconds = safeSize / MIN_COMMIT_THROUGHPUT_BYTES_PER_SEC
+            val extraMs = if (extraSeconds > (Long.MAX_VALUE - safeBase) / 1_000L) {
+                Long.MAX_VALUE - safeBase
+            } else {
+                extraSeconds * 1_000L
+            }
+            return safeBase + extraMs
+        }
 
         fun createDefaultHttpClient(
             connectTimeoutMs: Long = FsapConstants.T_TCP_CONNECT_TIMEOUT_MS,

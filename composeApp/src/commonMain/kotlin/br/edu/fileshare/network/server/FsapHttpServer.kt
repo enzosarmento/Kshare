@@ -426,6 +426,7 @@ class FsapHttpServer(
                         )
                     }.apply {
                         engineConfig.reuseAddress = true
+                        engineConfig.connectionIdleTimeoutSeconds = maxOf(engineConfig.connectionIdleTimeoutSeconds, 180)
                     }.also { engine = it }
                 }
 

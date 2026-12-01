@@ -392,7 +392,11 @@ class ServerTransferSessionManager(
 
             session.currentFileId = fileId
             session.bytesReceivedByFile[fileId] = 0L
-            uploadJob?.let { session.activeUploadJobs += it }
+            uploadJob?.let { job ->
+                if (session.activeUploadJobs.add(job)) {
+                    tokenManager.acquireActiveStream(transferId)
+                }
+            }
             item
         }
 
@@ -403,8 +407,11 @@ class ServerTransferSessionManager(
     suspend fun finishUploadJobReference(transferId: String, uploadJob: Job?) {
         val session = findSession(transferId) ?: return
         if (uploadJob == null) return
-        session.mutex.withLock {
+        val removed = session.mutex.withLock {
             session.activeUploadJobs.remove(uploadJob)
+        }
+        if (removed) {
+            tokenManager.releaseActiveStream(transferId)
         }
     }
 
@@ -446,6 +453,7 @@ class ServerTransferSessionManager(
                 TransferState.TRANSFERRING
             }
         }
+        tokenManager.extendSessionAfterCommit(transferId)
         publishSnapshots()
         return resultState
     }

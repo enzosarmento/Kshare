@@ -78,9 +78,13 @@ object IncrementalSha256Channel {
         source: FileSource,
         writeChannel: ByteWriteChannel,
         chunkSizeBytes: Int = FsapConstants.CHUNK_SIZE_BYTES,
+        writeTimeoutMs: Long = FsapConstants.T_STREAM_READ_TIMEOUT_MS,
+        transferId: String? = null,
+        fileId: String? = null,
         onChunkSent: suspend (bytesSent: Long) -> Unit = {},
     ): Long {
         require(chunkSizeBytes > 0) { "chunkSizeBytes deve ser positivo: $chunkSizeBytes" }
+        require(writeTimeoutMs > 0L) { "writeTimeoutMs deve ser positivo: $writeTimeoutMs" }
         val buffer = ByteArray(chunkSizeBytes)
         var totalSent = 0L
 
@@ -91,11 +95,16 @@ object IncrementalSha256Channel {
                 if (read < 0) break
                 if (read == 0) continue
 
-                writeChannel.writeFully(buffer, 0, read)
+                writeWithTimeout(writeTimeoutMs, transferId, fileId) {
+                    writeChannel.writeFully(buffer, 0, read)
+                    writeChannel.flush()
+                }
                 totalSent += read
                 onChunkSent(totalSent)
             }
-            writeChannel.flush()
+            writeWithTimeout(writeTimeoutMs, transferId, fileId) {
+                writeChannel.flush()
+            }
         } finally {
             withContext(NonCancellable) {
                 runCatching { session.close() }
@@ -103,6 +112,27 @@ object IncrementalSha256Channel {
         }
 
         return totalSent
+    }
+
+    private suspend fun writeWithTimeout(
+        writeTimeoutMs: Long,
+        transferId: String?,
+        fileId: String?,
+        block: suspend () -> Unit,
+    ) {
+        try {
+            withTimeout(writeTimeoutMs) {
+                block()
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            throw FsapProtocolException(
+                errorCode = FsapErrorCode.STREAM_TIMEOUT,
+                message = "Timeout de escrita do fluxo binario apos ${writeTimeoutMs}ms.",
+                transferId = transferId,
+                fileId = fileId,
+                cause = timeout,
+            )
+        }
     }
 
     suspend fun receiveChannelToSinkVerified(
