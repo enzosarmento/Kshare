@@ -9,6 +9,7 @@ import br.edu.fileshare.storage.SyntheticPatternFileSource
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.close
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -188,5 +189,81 @@ class IncrementalSha256ChannelTest {
             assertEquals(FsapErrorCode.STREAM_TIMEOUT, timeoutEx.errorCode)
             assertTrue(sink.stagedPartKeys().isEmpty())
             assertTrue(sink.committedFileNames().isEmpty())
+        }
+
+    @Test
+    fun `copySourceToWriteChannel falha com STREAM_TIMEOUT se escrita travar mas conclui se cada bloco fluir dentro do limite`() =
+        runTest {
+            val payload = ByteArray(16_384) { idx -> (idx % 251).toByte() }
+            val source = InMemoryFileSource("stream_longo.bin", payload)
+
+            // Canal cujo flush suspende alem do timeout de escrita (500 ms > 100 ms) -> STREAM_TIMEOUT
+            val stalledDelegate = io.ktor.utils.io.ByteChannel(autoFlush = true)
+            val stalledChannel = object : io.ktor.utils.io.ByteWriteChannel by stalledDelegate {
+                override suspend fun flush() {
+                    delay(500L)
+                }
+            }
+            val writeTimeoutEx = assertFailsWith<FsapProtocolException> {
+                IncrementalSha256Channel.copySourceToWriteChannel(
+                    source = source,
+                    writeChannel = stalledChannel,
+                    chunkSizeBytes = 16_384,
+                    writeTimeoutMs = 100L,
+                    transferId = TRANSFER_ID,
+                    fileId = "f-stall",
+                )
+            }
+            assertEquals(FsapErrorCode.STREAM_TIMEOUT, writeTimeoutEx.errorCode)
+            assertEquals("f-stall", writeTimeoutEx.fileId)
+            stalledDelegate.close()
+
+            // Com leitura ritmada de blocos menores dentro do timeout individual (45 ms < 100 ms),
+            // o envio total excede 3x writeTimeoutMs (~450 ms) e ainda assim conclui com sucesso.
+            val pacedChannel = ByteChannel(autoFlush = true)
+            val pacingSource = object : br.edu.fileshare.storage.FileSource {
+                override val fileName: String = "ritmado.bin"
+                override val sizeBytes: Long = payload.size.toLong()
+                override val mimeType: String = "application/octet-stream"
+
+                override suspend fun openReadSession() = object : br.edu.fileshare.storage.FileReadSession {
+                    private var offset = 0
+
+                    override suspend fun readChunk(buffer: ByteArray): Int {
+                        if (offset >= payload.size) return -1
+                        delay(45L)
+                        val count = minOf(2_048, payload.size - offset)
+                        payload.copyInto(buffer, 0, offset, offset + count)
+                        offset += count
+                        return count
+                    }
+
+                    override suspend fun close() = Unit
+                }
+            }
+
+            val drainBuffer = ByteArray(4_096)
+            val received = mutableListOf<Byte>()
+            val readerJob = launch {
+                while (!pacedChannel.isClosedForRead) {
+                    val n = pacedChannel.readAvailable(drainBuffer, 0, drainBuffer.size)
+                    if (n < 0) break
+                    for (i in 0 until n) {
+                        received += drainBuffer[i]
+                    }
+                }
+            }
+
+            val totalSent = IncrementalSha256Channel.copySourceToWriteChannel(
+                source = pacingSource,
+                writeChannel = pacedChannel,
+                chunkSizeBytes = 2_048,
+                writeTimeoutMs = 100L,
+            )
+            pacedChannel.close()
+            readerJob.join()
+
+            assertEquals(payload.size.toLong(), totalSent)
+            assertContentEquals(payload, received.toByteArray())
         }
 }

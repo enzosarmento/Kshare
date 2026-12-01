@@ -48,6 +48,7 @@ class TransferTokenManager(
         val token: String,
         val allowedFileIds: Set<String>,
         var expiresAtEpochMillis: Long,
+        var activeStreams: Int = 0,
     )
 
     private val lock = PlatformLock()
@@ -128,7 +129,7 @@ class TransferTokenManager(
                     reason = "Nenhum token ativo encontrado para a sessao '$transferId'.",
                 )
 
-            if (now >= entry.expiresAtEpochMillis) {
+            if (entry.activeStreams == 0 && now >= entry.expiresAtEpochMillis) {
                 activeTokens.remove(transferId)
                 return@withLock TokenValidationResult.Denied(
                     errorCode = FsapErrorCode.UNAUTHORIZED_TRANSFER,
@@ -170,10 +171,47 @@ class TransferTokenManager(
         val now = clock.epochMillis()
         return lock.withLock {
             val entry = activeTokens[transferId] ?: return@withLock false
-            if (now >= entry.expiresAtEpochMillis) {
+            if (entry.activeStreams == 0 && now >= entry.expiresAtEpochMillis) {
                 activeTokens.remove(transferId)
                 return@withLock false
             }
+            entry.expiresAtEpochMillis = now + tokenTtlMillis
+            true
+        }
+    }
+
+    /**
+     * Marca que existe um upload/commit em andamento para a sessao, impedindo expiracao por TTL
+     * ocioso enquanto operacoes longas de streaming ou flush/commit em disco estao executando.
+     */
+    fun acquireActiveStream(transferId: String): Boolean {
+        val now = clock.epochMillis()
+        return lock.withLock {
+            val entry = activeTokens[transferId] ?: return@withLock false
+            if (entry.activeStreams == 0 && now >= entry.expiresAtEpochMillis) {
+                activeTokens.remove(transferId)
+                return@withLock false
+            }
+            entry.activeStreams += 1
+            entry.expiresAtEpochMillis = now + tokenTtlMillis
+            true
+        }
+    }
+
+    fun releaseActiveStream(transferId: String): Boolean {
+        val now = clock.epochMillis()
+        return lock.withLock {
+            val entry = activeTokens[transferId] ?: return@withLock false
+            entry.activeStreams = (entry.activeStreams - 1).coerceAtLeast(0)
+            entry.expiresAtEpochMillis = now + tokenTtlMillis
+            true
+        }
+    }
+
+    fun extendSessionAfterCommit(transferId: String): Boolean {
+        val now = clock.epochMillis()
+        return lock.withLock {
+            val entry = activeTokens[transferId] ?: return@withLock false
             entry.expiresAtEpochMillis = now + tokenTtlMillis
             true
         }
@@ -187,7 +225,7 @@ class TransferTokenManager(
         val now = clock.epochMillis()
         return lock.withLock {
             val expiredIds = activeTokens.values
-                .filter { now >= it.expiresAtEpochMillis }
+                .filter { it.activeStreams == 0 && now >= it.expiresAtEpochMillis }
                 .map { it.transferId }
             expiredIds.forEach { activeTokens.remove(it) }
             expiredIds.size

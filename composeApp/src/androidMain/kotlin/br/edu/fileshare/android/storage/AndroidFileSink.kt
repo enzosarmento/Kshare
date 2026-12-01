@@ -369,7 +369,8 @@ class AndroidFileSink(
         stagingDirectory = File(context.applicationContext.cacheDir, INCOMING_DIR_NAME),
         publisher = createDefaultPublisher(context.applicationContext, safTreeUri),
         availableStagingBytesProvider = {
-            val dir = File(context.applicationContext.cacheDir, INCOMING_DIR_NAME).apply { mkdirs() }
+            val dir = File(context.applicationContext.cacheDir, INCOMING_DIR_NAME)
+            if (!dir.exists()) dir.mkdirs()
             StatFs(dir.absolutePath).availableBytes
         },
         mimeTypeResolver = { fileName -> inferAndroidMimeType(fileName) },
