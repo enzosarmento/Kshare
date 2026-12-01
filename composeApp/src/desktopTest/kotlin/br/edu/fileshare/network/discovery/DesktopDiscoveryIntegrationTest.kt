@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.ServerSocket
 import java.nio.file.Files
 import kotlin.test.Test
@@ -99,8 +100,12 @@ class DesktopDiscoveryIntegrationTest {
                 }
                 assertTrue(registryB.findById(identityA.deviceId) == null)
             } finally {
-                coordinatorA.stop("TEST_CLEANUP")
-                coordinatorB.stop("TEST_CLEANUP")
+                withTimeoutOrNull(3_000L) {
+                    runCatching { coordinatorA.stop("TEST_CLEANUP") }
+                    runCatching { coordinatorB.stop("TEST_CLEANUP") }
+                }
+                runCatching { transportA.close() }
+                runCatching { transportB.close() }
                 delay(50L)
                 scopeA.cancel()
                 scopeB.cancel()

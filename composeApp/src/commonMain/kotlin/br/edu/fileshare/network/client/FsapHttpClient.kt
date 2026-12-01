@@ -749,8 +749,33 @@ class FsapHttpClient(
                         return@launch
                     }
 
-                    val bodySucceeded = runCatching { bodyUploadCompleted.await() }.isSuccess
-                    if (!bodySucceeded) return@launch
+                    val bodyResult = runCatching { bodyUploadCompleted.await() }
+                    if (bodyResult.isFailure) {
+                        val teardownWaitMs = if (timeoutState.timeoutFailure != null) {
+                            250L
+                        } else {
+                            streamTimeoutMs.coerceIn(500L, 5_000L)
+                        }
+                        delay(teardownWaitMs)
+                        if (!timeoutState.responseReceived && putDeferred.isActive) {
+                            val bodyError = timeoutState.timeoutFailure ?: bodyResult.exceptionOrNull()
+                            val fallbackFailure = when (bodyError) {
+                                is FsapProtocolException -> bodyError
+                                else -> FsapProtocolException(
+                                    errorCode = FsapErrorCode.CONNECTION_LOST,
+                                    message = "Conexao interrompida durante transmissao para ${session.endpoint.host}:${session.endpoint.port}.",
+                                    transferId = session.transferId,
+                                    fileId = fileItem.fileId,
+                                    cause = bodyError,
+                                )
+                            }
+                            if (timeoutState.timeoutFailure == null) {
+                                timeoutState.timeoutFailure = fallbackFailure
+                            }
+                            putDeferred.cancel(CancellationException(fallbackFailure.message, fallbackFailure))
+                        }
+                        return@launch
+                    }
 
                     val verifyTimeoutMs = computePostUploadVerifyTimeoutMs(streamTimeoutMs, fileItem.sizeBytes)
                     delay(verifyTimeoutMs)

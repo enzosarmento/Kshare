@@ -1,11 +1,22 @@
 package br.edu.fileshare.network.discovery
 
+import br.edu.fileshare.core.logging.InMemoryFsapLogger
+import br.edu.fileshare.protocol.model.DeviceIdentity
+import br.edu.fileshare.protocol.model.DeviceType
+import br.edu.fileshare.protocol.model.PlatformType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.net.Inet4Address
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import kotlin.system.measureTimeMillis
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -116,5 +127,81 @@ class JvmMulticastTransportTest {
             Files.deleteIfExists(tempRoute)
         }
     }
+
+    @Test
+    fun `receive silencioso respeita cancelamento via withTimeout e DiscoveryCoordinator stop nao trava sem trafego`() =
+        runBlocking {
+            val silentTransport = JvmMulticastTransport(
+                port = 0,
+                enableLoopback = false,
+                allowLoopbackFallback = false,
+            )
+            try {
+                silentTransport.open()
+                assertTrue(silentTransport.isOpen)
+
+                val timeoutElapsedMs = measureTimeMillis {
+                    assertFailsWith<TimeoutCancellationException> {
+                        withTimeout(350L) {
+                            silentTransport.receive()
+                        }
+                    }
+                }
+                assertTrue(
+                    timeoutElapsedMs < 2_000L,
+                    "withTimeout sobre receive() silencioso demorou ${timeoutElapsedMs}ms.",
+                )
+                assertTrue(silentTransport.isOpen)
+            } finally {
+                silentTransport.close()
+            }
+            assertFalse(silentTransport.isOpen)
+            assertNull(silentTransport.receive())
+
+            val logger = InMemoryFsapLogger()
+            val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val coordinatorTransport = JvmMulticastTransport(
+                port = 0,
+                enableLoopback = false,
+                allowLoopbackFallback = false,
+                logger = logger,
+            )
+            val peerRegistry = PeerRegistry(logger = logger)
+            val identity = DeviceIdentity(
+                deviceId = "550e8400-e29b-41d4-a716-446655440999",
+                alias = "No-Silencioso",
+                deviceType = DeviceType.DESKTOP,
+                platform = PlatformType.WINDOWS,
+                httpPort = 53317,
+            )
+            val coordinator = DiscoveryCoordinator(
+                transport = coordinatorTransport,
+                peerRegistry = peerRegistry,
+                localIdentityProvider = { identity },
+                scope = coordinatorScope,
+                announceIntervalMs = 5_000L,
+                logger = logger,
+            )
+
+            try {
+                coordinator.start()
+                delay(50L)
+                val stopElapsedMs = measureTimeMillis {
+                    withTimeout(2_000L) {
+                        coordinator.stop(reason = "REGRESSION_SILENT_STOP")
+                    }
+                }
+                assertTrue(
+                    stopElapsedMs < 2_000L,
+                    "DiscoveryCoordinator.stop() em socket silencioso levou ${stopElapsedMs}ms.",
+                )
+                assertFalse(coordinator.isRunning)
+                assertFalse(coordinatorTransport.isOpen)
+            } finally {
+                runCatching { withTimeout(1_000L) { coordinator.stop("TEST_CLEANUP") } }
+                runCatching { coordinatorTransport.close() }
+                coordinatorScope.cancel()
+            }
+        }
 }
 

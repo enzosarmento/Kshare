@@ -82,9 +82,10 @@ class DiscoveryCoordinator(
                 sweeper.start()
                 started = true
             } catch (ex: Throwable) {
-                runCatching { sweeper.stop() }
-                runCatching { listener.stop() }
                 runCatching { transport.close() }
+                runCatching { sweeper.stop() }
+                runCatching { broadcaster.stop(reason = "START_FAILED") }
+                runCatching { listener.stop() }
                 throw ex
             }
         }
@@ -127,8 +128,9 @@ class DiscoveryCoordinator(
             started = false
             runCatching { sweeper.stop() }
             runCatching { broadcaster.stop(reason = reason) }
-            runCatching { listener.stop() }
+            // Fecha o socket UDP antes de aguardar o listener para desbloquear receive() imediatamente.
             runCatching { transport.close() }
+            runCatching { listener.stop() }
         }
     }
 }

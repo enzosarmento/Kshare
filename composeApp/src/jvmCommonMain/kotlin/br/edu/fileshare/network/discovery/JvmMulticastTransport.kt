@@ -2,6 +2,9 @@ package br.edu.fileshare.network.discovery
 
 import br.edu.fileshare.core.logging.FsapLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,6 +15,7 @@ import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.StandardSocketOptions
 
 /**
@@ -70,6 +74,7 @@ class JvmMulticastTransport(
                 try {
                     multicastSocket.reuseAddress = true
                     multicastSocket.broadcast = true
+                    multicastSocket.soTimeout = RECEIVE_POLL_TIMEOUT_MS
                     multicastSocket.bind(InetSocketAddress(port))
                     multicastSocket.timeToLive = ttl
                     runCatching {
@@ -174,7 +179,7 @@ class JvmMulticastTransport(
             .mapNotNull { it.broadcastAddress }
             .distinctBy { it.hostAddress }
 
-        if (initialOpen && updatedJoined.isEmpty() && updatedBroadcasts.isEmpty() && allowLoopbackFallback) {
+        if (initialOpen && updatedJoined.isEmpty() && allowLoopbackFallback) {
             val loopbackNic = runCatching {
                 NetworkInterface.getByInetAddress(InetAddress.getLoopbackAddress())
             }.getOrNull()
@@ -240,6 +245,18 @@ class JvmMulticastTransport(
                             )
                         }
                     }
+                } else if (allowLoopbackFallback) {
+                    try {
+                        val loopbackPacket = DatagramPacket(bytes, bytes.size, targetGroup, activePort)
+                        activeSocket.send(loopbackPacket)
+                        sentCount++
+                    } catch (ex: Throwable) {
+                        lastError = ex
+                        logger?.warn(
+                            component = "JvmMulticastTransport",
+                            message = "Falha ao enviar datagrama multicast loopback: ${ex.message}",
+                        )
+                    }
                 }
 
                 // Envio complementar em broadcast de sub-rede para SoftAP/Hotspot Android ou Windows
@@ -272,20 +289,34 @@ class JvmMulticastTransport(
         return withContext(Dispatchers.IO) {
             val buffer = ByteArray(maxDatagramBytes)
             val packet = DatagramPacket(buffer, buffer.size)
-            try {
-                activeSocket.receive(packet)
-                if (!openFlag) return@withContext null
-                UdpDatagram(
-                    bytes = buffer.copyOf(packet.length),
-                    sourceIp = packet.address?.hostAddress ?: "",
-                    sourcePort = packet.port,
-                )
-            } catch (ex: SocketException) {
-                if (!openFlag || activeSocket.isClosed) {
-                    null
-                } else {
-                    throw ex
+            while (isActive && openFlag && !activeSocket.isClosed) {
+                try {
+                    activeSocket.receive(packet)
+                    if (!openFlag) return@withContext null
+                    return@withContext UdpDatagram(
+                        bytes = buffer.copyOf(packet.length),
+                        sourceIp = packet.address?.hostAddress ?: "",
+                        sourcePort = packet.port,
+                    )
+                } catch (_: SocketTimeoutException) {
+                    if (!openFlag || activeSocket.isClosed) {
+                        return@withContext null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    continue
+                } catch (ex: SocketException) {
+                    if (!openFlag || activeSocket.isClosed) {
+                        return@withContext null
+                    } else {
+                        throw ex
+                    }
                 }
+            }
+            if (!openFlag || activeSocket.isClosed) {
+                null
+            } else {
+                currentCoroutineContext().ensureActive()
+                null
             }
         }
     }
@@ -293,8 +324,6 @@ class JvmMulticastTransport(
     override fun close() {
         openFlag = false
         val currentSocket = socket
-        val currentGroup = groupAddress
-        val currentJoined = joinedInterfaces
 
         socket = null
         groupAddress = null
@@ -302,18 +331,14 @@ class JvmMulticastTransport(
         broadcastTargets = emptyList()
         interfaceSnapshotKey = emptyList()
 
+        // Fecha o socket imediatamente para desbloquear qualquer receive() ativo sem
+        // bloquear em leaveGroup() sobre Winsock/DatagramSocketAdaptor no Windows.
         if (currentSocket != null && !currentSocket.isClosed) {
-            if (currentGroup != null) {
-                val groupAddr = InetSocketAddress(currentGroup, activePort)
-                for (netIf in currentJoined) {
-                    runCatching { currentSocket.leaveGroup(groupAddr, netIf) }
-                }
-                if (currentJoined.isEmpty()) {
-                    @Suppress("DEPRECATION")
-                    runCatching { currentSocket.leaveGroup(currentGroup) }
-                }
-            }
             runCatching { currentSocket.close() }
         }
+    }
+
+    private companion object {
+        const val RECEIVE_POLL_TIMEOUT_MS = 250
     }
 }
