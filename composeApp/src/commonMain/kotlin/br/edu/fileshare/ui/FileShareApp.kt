@@ -164,7 +164,9 @@ fun FileShareApp(
                         NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                             windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
-                            modifier = Modifier.fillMaxHeight(),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .widthIn(min = 112.dp),
                         ) {
                             Spacer(modifier = Modifier.height(12.dp))
                             MainTab.entries.forEach { tab ->
@@ -178,7 +180,14 @@ fun FileShareApp(
                                             activeTransfersCount = activeTransfersCount,
                                         )
                                     },
-                                    label = { Text(tab.title) },
+                                    label = {
+                                        Text(
+                                            text = tab.title,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -197,7 +206,12 @@ fun FileShareApp(
                             .weight(1f)
                             .fillMaxHeight()
                             .then(contentInsetsModifier)
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                            .padding(
+                                start = if (useNavigationRail) 8.dp else 16.dp,
+                                end = 16.dp,
+                                top = 14.dp,
+                                bottom = 14.dp,
+                            ),
                     ) {
                         when (state.activeTab) {
                             MainTab.SEND -> SendTabContent(
