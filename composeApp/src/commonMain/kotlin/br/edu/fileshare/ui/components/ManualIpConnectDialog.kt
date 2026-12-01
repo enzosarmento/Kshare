@@ -99,7 +99,7 @@ fun ManualIpConnectDialog(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Informe o endereço IPv4 e a porta HTTP/TCP do dispositivo FSAP na mesma rede local.",
+                    text = "Informe o endereço IPv4 e a porta HTTP/TCP do dispositivo FSAP na mesma rede local ou Hotspot móvel.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
