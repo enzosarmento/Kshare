@@ -122,6 +122,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        runtime?.onHostResumed()
+    }
+
     override fun onDestroy() {
         runtime?.close()
         runtime = null

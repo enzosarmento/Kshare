@@ -39,12 +39,15 @@ data class UdpDatagram(
 }
 
 /**
- * Metadados de uma interface LAN fisica elegivel para descoberta FSAP/1.0.
+ * Metadados de uma interface LAN ou Hotspot elegivel para descoberta FSAP/1.0.
  */
 data class LanInterfaceInfo(
     val name: String,
     val displayName: String,
     val ipv4Address: String,
+    val supportsMulticast: Boolean = true,
+    val broadcastAddress: String? = null,
+    val subnetGatewayCandidate: String? = null,
 )
 
 /**
@@ -70,8 +73,18 @@ object NetworkInterfaceFilter {
         val lowerDisplay = displayName.trim().lowercase()
         if (lowerName.isEmpty()) return true
         return EXCLUDED_NAME_PREFIXES.any { prefix ->
-            lowerName.startsWith(prefix) || lowerDisplay.startsWith(prefix)
+            matchesExcludedPrefix(lowerName, prefix) || matchesExcludedPrefix(lowerDisplay, prefix)
         }
+    }
+
+    private fun matchesExcludedPrefix(candidate: String, prefix: String): Boolean {
+        if (prefix == "lo") {
+            // Evita falso positivo em adaptadores Windows "Local Area Connection*" (usados em Hotspot/tethering).
+            return candidate == "lo" ||
+                (candidate.startsWith("lo") && candidate.length > 2 && candidate[2].isDigit()) ||
+                candidate.startsWith("loopback")
+        }
+        return candidate.startsWith(prefix)
     }
 
     fun isRfc1918Ipv4(ipAddress: String): Boolean {
@@ -87,7 +100,7 @@ object NetworkInterfaceFilter {
     }
 
     /**
-     * Valida os 6 criterios normativos de `docs/discovery.md` e retorna o primeiro IPv4 RFC 1918 valido, ou `null`.
+     * Valida os 6 criterios normativos de `docs/discovery.md` para multicast e retorna o primeiro IPv4 RFC 1918 valido, ou `null`.
      */
     fun selectValidRfc1918Ip(
         name: String,
@@ -98,7 +111,30 @@ object NetworkInterfaceFilter {
         isVirtual: Boolean,
         ipv4Addresses: List<String>,
     ): String? {
-        if (!isUp || isLoopback || !supportsMulticast || isVirtual) return null
+        if (!supportsMulticast) return null
+        return selectValidHostIp(
+            name = name,
+            displayName = displayName,
+            isUp = isUp,
+            isLoopback = isLoopback,
+            isVirtual = isVirtual,
+            ipv4Addresses = ipv4Addresses,
+        )
+    }
+
+    /**
+     * Seleciona o primeiro IPv4 RFC 1918 valido para hospedagem TCP e broadcast de sub-rede,
+     * aceitando interfaces SoftAP/Hotspot (`swlan*`, `ap*`, `rndis*`) mesmo quando `supportsMulticast` for falso.
+     */
+    fun selectValidHostIp(
+        name: String,
+        displayName: String,
+        isUp: Boolean,
+        isLoopback: Boolean,
+        isVirtual: Boolean,
+        ipv4Addresses: List<String>,
+    ): String? {
+        if (!isUp || isLoopback || isVirtual) return null
         if (isExcludedInterfaceName(name, displayName)) return null
         return ipv4Addresses.firstOrNull { isRfc1918Ipv4(it) }
     }
@@ -138,6 +174,12 @@ interface MulticastTransport : AutoCloseable {
     suspend fun open()
 
     suspend fun send(bytes: ByteArray)
+
+    /**
+     * Reavalia interfaces de rede ativas (ex: ativacao de Hotspot/Wi-Fi apos inicio do no) e
+     * retorna `true` se o conjunto de interfaces mudou.
+     */
+    suspend fun refreshInterfaces(): Boolean = false
 
     /**
      * Aguarda o proximo datagrama do grupo multicast ou retorna `null` quando o transporte e fechado.

@@ -27,6 +27,9 @@ class DiscoveryCoordinator(
     sweepIntervalMs: Long = DiscoveryDefaults.PEER_SWEEP_INTERVAL_MS,
     staleAfterMs: Long = FsapConstants.T_PEER_STALE_MS,
     ttlAfterMs: Long = FsapConstants.T_PEER_TTL_MS,
+    private val onInterfacesChanged: suspend () -> Unit = {},
+    private val onPeriodicTick: suspend () -> Unit = {},
+    private val onManualRefresh: suspend () -> Unit = {},
     private val logger: FsapLogger? = null,
 ) {
     private val lifecycleMutex = Mutex()
@@ -39,6 +42,12 @@ class DiscoveryCoordinator(
         uuidGenerator = uuidGenerator,
         clock = clock,
         announceIntervalMs = announceIntervalMs,
+        onBeforePeriodicAnnounce = {
+            if (transport.refreshInterfaces()) {
+                runCatching { onInterfacesChanged() }
+            }
+            runCatching { onPeriodicTick() }
+        },
         logger = logger,
     )
 
@@ -99,9 +108,17 @@ class DiscoveryCoordinator(
     }
 
     suspend fun refresh(): Result<Unit> = runCatching {
-        if (started && transport.isOpen) {
-            broadcaster.triggerDiscover()
+        if (!started || !transport.isOpen) {
+            startBestEffort()
         }
+        if (started && transport.isOpen) {
+            if (transport.refreshInterfaces()) {
+                runCatching { onInterfacesChanged() }
+            }
+            broadcaster.triggerDiscover()
+            broadcaster.sendAnnounceNow()
+        }
+        runCatching { onManualRefresh() }
     }
 
     suspend fun stop(reason: String = "USER_SHUTDOWN") {

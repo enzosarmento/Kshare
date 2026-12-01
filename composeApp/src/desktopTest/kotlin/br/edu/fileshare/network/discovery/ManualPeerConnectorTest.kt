@@ -22,7 +22,13 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.net.ServerSocket
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -229,6 +235,117 @@ class ManualPeerConnectorTest {
             } finally {
                 connector.close()
                 nonFsapServer.stop(200, 500)
+            }
+        }
+
+    @Test
+    fun `HotspotFallbackCoordinator conecta ao gateway Hotspot e registra par reciprocamente sem UDP`() =
+        runBlocking {
+            val clock = FakeClock()
+            val logger = InMemoryFsapLogger(clock)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+            val registryA = PeerRegistry(clock = clock, logger = logger)
+            val registryB = PeerRegistry(clock = clock, logger = logger)
+
+            var identityA = REMOTE_SERVER.copy(alias = "Celular-Hotspot-4G")
+            var identityB = LOCAL_CLIENT.copy(alias = "Notebook-Cliente")
+
+            lateinit var connectorA: ManualPeerConnector
+            lateinit var connectorB: ManualPeerConnector
+            lateinit var fallbackA: HotspotFallbackCoordinator
+            lateinit var fallbackB: HotspotFallbackCoordinator
+
+            val serverA = FsapHttpServer(
+                config = FsapHttpServerConfig(
+                    identity = identityA,
+                    host = "127.0.0.1",
+                    port = 0,
+                    onPeerIdentifyReceived = { caller, remoteAddr ->
+                        fallbackA.handleIncomingIdentify(scope, caller, remoteAddr)
+                    },
+                ),
+                logger = logger,
+                clock = clock,
+            )
+            val serverB = FsapHttpServer(
+                config = FsapHttpServerConfig(
+                    identity = identityB,
+                    host = "127.0.0.1",
+                    port = 0,
+                    onPeerIdentifyReceived = { caller, remoteAddr ->
+                        fallbackB.handleIncomingIdentify(scope, caller, remoteAddr)
+                    },
+                ),
+                logger = logger,
+                clock = clock,
+            )
+
+            val portA = serverA.start()
+            val portB = serverB.start()
+            identityA = identityA.copy(httpPort = portA)
+            identityB = identityB.copy(httpPort = portB)
+
+            connectorA = ManualPeerConnector(
+                localIdentity = identityA,
+                peerRegistry = registryA,
+                logger = logger,
+                clock = clock,
+            )
+            connectorB = ManualPeerConnector(
+                localIdentity = identityB,
+                peerRegistry = registryB,
+                logger = logger,
+                clock = clock,
+            )
+
+            fallbackA = HotspotFallbackCoordinator(
+                localDeviceId = identityA.deviceId,
+                localAddressesProvider = { listOf("192.168.43.1") },
+                gatewayCandidatesProvider = { emptyList() },
+                peerRegistry = registryA,
+                probeConnector = connectorA,
+                clock = clock,
+                defaultHttpPort = portA,
+                allowLoopbackRemoteIdentify = true,
+                logger = logger,
+            )
+            fallbackB = HotspotFallbackCoordinator(
+                localDeviceId = identityB.deviceId,
+                localAddressesProvider = { listOf("192.168.43.150") },
+                gatewayCandidatesProvider = { listOf("127.0.0.1") },
+                peerRegistry = registryB,
+                probeConnector = connectorB,
+                clock = clock,
+                defaultHttpPort = portA,
+                allowLoopbackRemoteIdentify = true,
+                logger = logger,
+            )
+
+            try {
+                // Cliente conectado ao Hotspot sonda o gateway (servidor A) sem multicast UDP
+                fallbackB.probeGateways(force = true)
+
+                val peerAOnB = withTimeout(5_000L) {
+                    registryB.peers.first { peers -> peers.any { it.deviceId == identityA.deviceId } }
+                }.first { it.deviceId == identityA.deviceId }
+                assertEquals("Celular-Hotspot-4G", peerAOnB.alias)
+                assertEquals(portA, peerAOnB.port)
+                assertEquals(PeerConnectionState.CONNECTED, peerAOnB.connectionState)
+
+                // Servidor Hotspot A deve enxergar reciprocamente o Cliente B via IDENTIFY
+                val peerBOnA = withTimeout(5_000L) {
+                    registryA.peers.first { peers -> peers.any { it.deviceId == identityB.deviceId } }
+                }.first { it.deviceId == identityB.deviceId }
+                assertEquals("Notebook-Cliente", peerBOnA.alias)
+                assertEquals(portB, peerBOnA.port)
+                assertEquals(PeerConnectionState.CONNECTED, peerBOnA.connectionState)
+            } finally {
+                connectorA.close()
+                connectorB.close()
+                serverA.stop()
+                serverB.stop()
+                scope.cancel()
             }
         }
 }

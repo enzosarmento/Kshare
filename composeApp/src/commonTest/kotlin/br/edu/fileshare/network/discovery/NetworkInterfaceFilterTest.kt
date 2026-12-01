@@ -117,5 +117,50 @@ class NetworkInterfaceFilterTest {
             ),
         )
     }
+
+    @Test
+    fun `aceita adaptadores hotspot Windows e SoftAP Android mesmo sem flag multicast`() {
+        // Windows Mobile Hotspot / ICS: displayName comeca com "Local Area Connection*", nao deve cair na regra "lo"
+        assertFalse(NetworkInterfaceFilter.isExcludedInterfaceName("net_10", "Local Area Connection* 10"))
+        assertFalse(NetworkInterfaceFilter.isExcludedInterfaceName("net_3", "Local Area Connection"))
+        assertTrue(NetworkInterfaceFilter.isExcludedInterfaceName("lo0", "lo0"))
+
+        assertEquals(
+            "192.168.137.1",
+            NetworkInterfaceFilter.selectValidRfc1918Ip(
+                name = "net_10",
+                displayName = "Local Area Connection* 10",
+                isUp = true,
+                isLoopback = false,
+                supportsMulticast = true,
+                isVirtual = false,
+                ipv4Addresses = listOf("192.168.137.1"),
+            ),
+        )
+
+        // Android SoftAP (swlan0 / ap0) pode operar com supportsMulticast=false mas precisa expor IP e broadcast
+        assertNull(
+            NetworkInterfaceFilter.selectValidRfc1918Ip(
+                name = "swlan0",
+                displayName = "swlan0",
+                isUp = true,
+                isLoopback = false,
+                supportsMulticast = false,
+                isVirtual = false,
+                ipv4Addresses = listOf("192.168.43.1"),
+            ),
+        )
+        assertEquals(
+            "192.168.43.1",
+            NetworkInterfaceFilter.selectValidHostIp(
+                name = "swlan0",
+                displayName = "swlan0",
+                isUp = true,
+                isLoopback = false,
+                isVirtual = false,
+                ipv4Addresses = listOf("192.168.43.1"),
+            ),
+        )
+    }
 }
 

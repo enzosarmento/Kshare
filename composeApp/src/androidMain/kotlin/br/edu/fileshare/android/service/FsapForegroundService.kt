@@ -21,6 +21,7 @@ import br.edu.fileshare.core.time.SystemClock
 import br.edu.fileshare.network.client.FsapHttpClient
 import br.edu.fileshare.network.discovery.DiscoveredPeer
 import br.edu.fileshare.network.discovery.DiscoveryCoordinator
+import br.edu.fileshare.network.discovery.HotspotFallbackCoordinator
 import br.edu.fileshare.network.discovery.ManualConnectResult
 import br.edu.fileshare.network.discovery.ManualPeerConnector
 import br.edu.fileshare.network.discovery.MulticastTransport
@@ -328,6 +329,7 @@ class FsapForegroundNodeController(
     initialHasCustomSaveDirectory: Boolean =
         initialSaveDirectoryLabel.isNotBlank() &&
             initialSaveDirectoryLabel != AndroidNodeIdentityHelper.DEFAULT_SAVE_DIRECTORY_LABEL,
+    private val gatewayCandidatesProvider: () -> List<String> = { emptyList() },
 ) {
     private val controllerScope = CoroutineScope(
         parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]),
@@ -409,6 +411,9 @@ class FsapForegroundNodeController(
     var manualConnector = createManualConnector(activeIdentity)
         private set
 
+    private var gatewayProbeConnector: ManualPeerConnector? = null
+    @Volatile
+    private var hotspotFallback: HotspotFallbackCoordinator? = null
     private var httpServer: FsapHttpServer? = null
     private var activeTlsBundle: PlatformTlsBundle? = null
     private var discoveryCoordinator: DiscoveryCoordinator? = null
@@ -520,6 +525,14 @@ class FsapForegroundNodeController(
                     port = port,
                     tlsBundle = tlsBundle,
                     autoSelectPortOnConflict = autoSelectPortOnConflict,
+                    onPeerIdentifyReceived = { callerIdentity, remoteAddress ->
+                        hotspotFallback?.handleIncomingIdentify(
+                            scope = controllerScope,
+                            callerIdentity = callerIdentity,
+                            remoteAddress = remoteAddress,
+                            httpServerUsesTls = _tlsEnabled.value,
+                        )
+                    },
                 ),
                 logger = logger,
                 clock = clock,
@@ -538,6 +551,18 @@ class FsapForegroundNodeController(
             httpClient.updateLocalIdentity(activeIdentity)
             manualConnector.close()
             manualConnector = createManualConnector(activeIdentity)
+            gatewayProbeConnector?.close()
+            val probeConnector = createGatewayProbeConnector(activeIdentity)
+            gatewayProbeConnector = probeConnector
+            hotspotFallback = HotspotFallbackCoordinator(
+                localDeviceId = localDeviceId,
+                localAddressesProvider = { _localAddresses.value },
+                gatewayCandidatesProvider = gatewayCandidatesProvider,
+                peerRegistry = peerRegistry,
+                probeConnector = probeConnector,
+                clock = clock,
+                logger = logger,
+            )
             httpServer = server
             _localAddresses.value = localAddressesProvider()
 
@@ -551,10 +576,28 @@ class FsapForegroundNodeController(
                 scope = controllerScope,
                 uuidGenerator = uuidGenerator,
                 clock = clock,
+                onInterfacesChanged = {
+                    _localAddresses.value = localAddressesProvider()
+                    controllerScope.launch(Dispatchers.IO) {
+                        hotspotFallback?.probeGateways(force = true)
+                    }
+                },
+                onPeriodicTick = {
+                    _localAddresses.value = localAddressesProvider()
+                    hotspotFallback?.probeGateways(force = false)
+                },
+                onManualRefresh = {
+                    _localAddresses.value = localAddressesProvider()
+                    hotspotFallback?.probeGateways(force = true)
+                },
                 logger = logger,
             )
             discoveryCoordinator = coordinator
             coordinator.startBestEffort()
+
+            controllerScope.launch(Dispatchers.IO) {
+                hotspotFallback?.probeGateways(force = true)
+            }
 
             nodeFsm.transition(LocalNodeEvent.EVT_INITIAL_ANNOUNCE_SENT)
             refreshNotificationSnapshot()
@@ -675,6 +718,9 @@ class FsapForegroundNodeController(
             }
         }
         manualConnector.close()
+        gatewayProbeConnector?.close()
+        gatewayProbeConnector = null
+        hotspotFallback = null
         httpClient.close()
         wakeLockManager.release()
         if (ownsScope) {
@@ -721,19 +767,22 @@ class FsapForegroundNodeController(
             )
         }
         httpServer = null
+        hotspotFallback = null
+        gatewayProbeConnector?.close()
+        gatewayProbeConnector = null
         if (reason != "NODE_RESTART") {
             activeTlsBundle = null
             _localTlsFingerprint.value = null
         }
         wakeLockManager.release()
 
-        if (nodeFsm.canTransition(LocalNodeEvent.EVT_CLEANUP_COMPLETED)) {
-            nodeFsm.transition(LocalNodeEvent.EVT_CLEANUP_COMPLETED)
-        }
-
         if (notifyHostStop) {
             lastNotificationState = null
             serviceHost.exitForegroundAndStopSelf()
+        }
+
+        if (nodeFsm.canTransition(LocalNodeEvent.EVT_CLEANUP_COMPLETED)) {
+            nodeFsm.transition(LocalNodeEvent.EVT_CLEANUP_COMPLETED)
         }
     }
 
@@ -812,6 +861,15 @@ class FsapForegroundNodeController(
         uuidGenerator = uuidGenerator,
     )
 
+    private fun createGatewayProbeConnector(identity: DeviceIdentity): ManualPeerConnector = ManualPeerConnector(
+        localIdentity = identity,
+        peerRegistry = peerRegistry,
+        logger = logger,
+        clock = clock,
+        uuidGenerator = uuidGenerator,
+        connectTimeoutMs = HotspotFallbackCoordinator.DEFAULT_PROBE_TIMEOUT_MS,
+    )
+
     private fun sanitizeAlias(raw: String): String =
         raw.replace("\n", " ").replace("\r", " ").trim()
             .ifBlank { "FileShare-Android" }
@@ -844,7 +902,7 @@ class FsapForegroundService : Service(), FsapServiceHost {
         val appContext = applicationContext
         val container = AndroidAppContainer()
         val logger = container.logger
-        val interfaceProvider = AndroidNetworkInterfaceProvider()
+        val interfaceProvider = AndroidNetworkInterfaceProvider(context = appContext)
 
         val savedTreeUriString = AndroidNodeIdentityHelper.getSavedTreeUri(appContext)
         var effectiveSaveLabel = AndroidNodeIdentityHelper.formatSaveDirectoryLabel(savedTreeUriString)
@@ -889,6 +947,7 @@ class FsapForegroundService : Service(), FsapServiceHost {
             logger = logger,
             clock = container.clock,
             initialSaveDirectoryLabel = effectiveSaveLabel,
+            gatewayCandidatesProvider = { interfaceProvider.listGatewayCandidates() },
         )
         controller = createdController
         FsapServiceRegistry.attach(createdController)

@@ -128,7 +128,9 @@ class AndroidFileShareRuntime(
                 }
             }
         },
-        initialAddressesProvider = { AndroidNetworkInterfaceProvider().listLocalIpv4Addresses() },
+        initialAddressesProvider = {
+            AndroidNetworkInterfaceProvider(context = context.applicationContext).listLocalIpv4Addresses()
+        },
         ensureNotificationPermission = { permissionRequester.ensureNotificationPermission() },
         logger = container.logger,
         clock = container.clock,
@@ -270,6 +272,19 @@ class AndroidFileShareRuntime(
             return Result.success(Unit)
         }
         return controller.refreshDiscovery()
+    }
+
+    /**
+     * Chamado quando a Activity retorna ao primeiro plano (ex: usuario ativou Hotspot nas configuracoes).
+     */
+    fun onHostResumed() {
+        runtimeScope.launch {
+            if (controllerFlow.value != null) {
+                refreshDiscovery()
+            } else {
+                _localAddresses.value = initialAddressesProvider()
+            }
+        }
     }
 
     suspend fun connectByManualIp(

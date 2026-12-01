@@ -70,6 +70,7 @@ data class FsapHttpServerConfig(
     val maxJsonBodyBytes: Int = FsapConstants.MAX_JSON_BODY_BYTES,
     val tlsBundle: br.edu.fileshare.security.tls.PlatformTlsBundle? = null,
     val autoSelectPortOnConflict: Boolean = true,
+    val onPeerIdentifyReceived: (suspend (callerIdentity: DeviceIdentity, remoteAddress: String) -> Unit)? = null,
 ) {
     val effectiveIdentity: DeviceIdentity
         get() = if (tlsBundle == null) {
@@ -248,6 +249,20 @@ private fun Routing.installIdentityRoutes(
                 peerId = requestEnvelope.senderId,
             ),
         )
+
+        val callerIdentity = DeviceIdentity(
+            deviceId = requestEnvelope.senderId,
+            alias = requestEnvelope.payload.alias.trim(),
+            deviceType = requestEnvelope.payload.deviceType,
+            platform = requestEnvelope.payload.platform,
+            protocolVersion = requestEnvelope.version,
+            httpPort = requestEnvelope.payload.httpPort,
+            capabilities = requestEnvelope.payload.capabilities,
+        )
+        val callerRemoteIp = call.request.local.remoteAddress
+        config.onPeerIdentifyReceived?.let { callback ->
+            runCatching { callback(callerIdentity, callerRemoteIp) }
+        }
 
         val responseEnvelope = buildIdentifyEnvelope(
             identity = config.effectiveIdentity,

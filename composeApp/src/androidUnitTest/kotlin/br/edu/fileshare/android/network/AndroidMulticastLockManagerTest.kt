@@ -265,5 +265,57 @@ class AndroidMulticastLockManagerTest {
 
         assertEquals(listOf("wlan0", "eth0"), selected.map { it.name })
     }
+
+    @Test
+    fun androidInterfaceHelperFilters4g5gTunnelVariantsAndPrioritizesHotspotAndTethering() {
+        val rawProvider = object : NetworkInterfaceProvider {
+            override fun listLanInterfaces(): List<LanInterfaceInfo> = listOf(
+                LanInterfaceInfo("v4-rmnet_data0", "4G XLAT", "10.12.0.4"),
+                LanInterfaceInfo("r_rmnet_data1", "5G Data", "10.13.0.9"),
+                LanInterfaceInfo("v4-ccmni0", "MediaTek 4G", "10.20.0.2"),
+                LanInterfaceInfo("clat4", "CLAT", "192.168.250.2"),
+                LanInterfaceInfo("wwan0", "WWAN", "10.30.0.5"),
+                LanInterfaceInfo("rndis0", "USB Tethering", "192.168.42.129"),
+                LanInterfaceInfo(
+                    name = "ap0",
+                    displayName = "SoftAP",
+                    ipv4Address = "192.168.100.1",
+                    supportsMulticast = false,
+                ),
+                LanInterfaceInfo(
+                    name = "swlan0",
+                    displayName = "Samsung Hotspot",
+                    ipv4Address = "192.168.187.1",
+                    supportsMulticast = true,
+                    subnetGatewayCandidate = null,
+                ),
+                LanInterfaceInfo(
+                    name = "wlan0",
+                    displayName = "Wi-Fi",
+                    ipv4Address = "192.168.43.120",
+                    subnetGatewayCandidate = "192.168.43.1",
+                ),
+                LanInterfaceInfo(
+                    name = "eth0",
+                    displayName = "Ethernet",
+                    ipv4Address = "192.168.187.20",
+                    // Mesmo IP de swlan0: nao deve sugerir o proprio IP local como gateway
+                    subnetGatewayCandidate = "192.168.187.1",
+                ),
+            )
+        }
+
+        val androidProvider = AndroidNetworkInterfaceProvider(rawProvider)
+        val selected = androidProvider.listLanInterfaces()
+
+        assertEquals(
+            listOf("wlan0", "swlan0", "ap0", "eth0", "rndis0"),
+            selected.map { it.name },
+        )
+        assertEquals(
+            listOf("192.168.43.1"),
+            androidProvider.listGatewayCandidates(),
+        )
+    }
 }
 
